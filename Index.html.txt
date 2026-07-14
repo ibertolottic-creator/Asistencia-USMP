@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <base target="_top">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Asistencia USMP Virtual</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body {
+      font-family: 'Inter', system-ui, sans-serif;
+      background-color: #e2e8f0; 
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      min-height: 100vh;
+      padding: 20px;
+    }
+    .container {
+      background-color: #ffffff;
+      padding: 35px 30px;
+      border-radius: 12px;
+      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
+      width: 100%;
+      max-width: 700px;
+      border-top: 5px solid #1e293b;
+    }
+    .collaborator-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 0;
+      border-bottom: 1px solid #e2e8f0;
+      flex-wrap: wrap; 
+      gap: 10px;
+    }
+    .collaborator-item:last-child { border-bottom: none; }
+    
+    .btn-loading {
+      opacity: 0.7;
+      cursor: not-allowed;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <img src="https://lh3.googleusercontent.com/d/1PKsD5DdSr5gzxpoh0mC-GVnBx5PAgp7Q" alt="USMP Logo" class="h-16 object-contain mx-auto mb-6">
+    
+    <h1 class="text-2xl font-bold text-slate-800 mb-6 text-center tracking-tight">Registro de Asistencia</h1>
+
+    <div class="mb-6">
+      <label class="block text-sm font-semibold text-slate-700 mb-3 uppercase tracking-wider">1. Seleccione su Área</label>
+      <div id="areasGrid" class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+        <p class="text-sm text-slate-500 col-span-full text-center">Cargando áreas...</p>
+      </div>
+    </div>
+
+    <div id="messageBox" class="hidden p-4 mb-4 text-sm rounded-lg text-center font-medium shadow-sm" role="alert"></div>
+
+    <div id="collaboratorsList" class="mt-8">
+      <p id="noCollaboratorsMessage" class="text-slate-500 text-sm text-center py-6 bg-slate-50 rounded-lg border border-dashed border-slate-300">
+        Seleccione un área para visualizar la lista del personal.
+      </p>
+    </div>
+  </div>
+
+  <script>
+    const areasGrid = document.getElementById('areasGrid');
+    const collaboratorsList = document.getElementById('collaboratorsList');
+    const noCollaboratorsMessage = document.getElementById('noCollaboratorsMessage');
+    const messageBox = document.getElementById('messageBox');
+    let currentActiveButton = null; 
+
+    function showMessage(msg, isError = false) {
+      messageBox.textContent = msg;
+      messageBox.className = `p-4 mb-4 text-sm rounded-lg text-center font-medium shadow-sm transition-all ${isError ? 'bg-red-50 text-red-800 border border-red-200' : 'bg-emerald-50 text-emerald-800 border border-emerald-200'}`;
+      messageBox.classList.remove('hidden');
+      setTimeout(() => messageBox.classList.add('hidden'), 5000);
+    }
+
+    function loadAreas() {
+      google.script.run
+        .withSuccessHandler(function(areas) {
+          areasGrid.innerHTML = '';
+          if (areas.length > 0) {
+            areas.forEach(area => {
+              const btn = document.createElement('button');
+              btn.textContent = area;
+              btn.className = 'py-2 px-3 border border-slate-300 rounded-md bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900 focus:outline-none transition-all text-sm font-medium text-center shadow-sm';
+              btn.onclick = () => selectArea(area, btn);
+              areasGrid.appendChild(btn);
+            });
+          }
+        })
+        .withFailureHandler(function(error) { showMessage("Error al cargar áreas.", true); })
+        .getAreas();
+    }
+
+    function selectArea(area, btnElement) {
+      if (currentActiveButton) {
+        currentActiveButton.classList.remove('bg-slate-800', 'text-white', 'border-slate-800', 'hover:bg-slate-900');
+        currentActiveButton.classList.add('bg-white', 'text-slate-700', 'border-slate-300', 'hover:bg-slate-100');
+      }
+      btnElement.classList.remove('bg-white', 'text-slate-700', 'border-slate-300', 'hover:bg-slate-100');
+      btnElement.classList.add('bg-slate-800', 'text-white', 'border-slate-800', 'hover:bg-slate-900');
+      currentActiveButton = btnElement;
+      loadCollaborators(area);
+    }
+
+    function loadCollaborators(selectedArea) {
+      collaboratorsList.innerHTML = '<div class="flex justify-center items-center py-6"><div class="animate-spin rounded-full h-6 w-6 border-b-2 border-slate-800"></div><span class="ml-3 text-sm font-medium text-slate-700">Cargando personal...</span></div>';
+      
+      google.script.run
+        .withSuccessHandler(function(collaborators) {
+          collaboratorsList.innerHTML = ''; 
+          collaborators.forEach(collab => {
+            const div = document.createElement('div');
+            div.className = 'collaborator-item';
+            const safeId = collab.name.replace(/[^a-zA-Z0-9]/g, '-');
+            div.innerHTML = `
+              <div class="flex-1 min-w-[200px]">
+                <h3 class="text-base font-semibold text-slate-800">${collab.name}</h3>
+                <p id="status-${safeId}" class="text-sm text-slate-500 mt-1">Esperando acción...</p>
+              </div>
+              <button onclick="registrarAsistencia('${collab.name}', '${selectedArea}', '${safeId}', this)" 
+                class="bg-slate-800 hover:bg-slate-900 text-white text-sm font-semibold py-2.5 px-6 rounded-md shadow-sm transition-colors duration-200">
+                Registrar
+              </button>
+            `;
+            collaboratorsList.appendChild(div);
+          });
+        })
+        .withFailureHandler(function(error) { showMessage("Error al cargar colaboradores.", true); })
+        .getCollaboratorsByArea(selectedArea);
+    }
+
+    function registrarAsistencia(name, area, safeId, btnElement) {
+      const statusElement = document.getElementById(`status-${safeId}`);
+      btnElement.disabled = true;
+      btnElement.textContent = "Procesando...";
+      statusElement.textContent = "Guardando...";
+
+      google.script.run
+        .withSuccessHandler(function(response) {
+          if(response.success) {
+            statusElement.textContent = `✅ ${response.message}`;
+            statusElement.classList.replace('text-slate-500', 'text-emerald-700');
+            if(response.marcasCompletadas >= 4) { btnElement.style.display = 'none'; } 
+            else { btnElement.disabled = false; btnElement.textContent = "Siguiente Marca"; }
+          } else {
+            statusElement.textContent = `❌ ${response.message}`;
+            statusElement.classList.replace('text-slate-500', 'text-red-700');
+          }
+        })
+        .withFailureHandler(function(error) {
+          statusElement.textContent = `❌ Error técnico.`;
+          btnElement.disabled = false;
+        })
+        .recordAttendance(area, name);
+    }
+
+    window.onload = loadAreas;
+  </script>
+</body>
+</html>

@@ -1,0 +1,104 @@
+/**
+ * @file Sincronizador.gs
+ * @description Script para unificar las marcas de asistencia presenciales y virtuales en la hoja ASISTENCIA_UNIFICADA.
+ */
+
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('⚙️ Sincronización')
+      .addItem('Unificar Asistencias', 'unificarAsistencias')
+      .addToUi();
+}
+
+function unificarAsistencias() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  
+  // Nombres de las hojas
+  const sheetPresencial = ss.getSheetByName("Nuevo registro de asistencia");
+  const sheetVirtual = ss.getSheetByName("Nuevo registro de asistencia virtuales");
+  let sheetUnificada = ss.getSheetByName("ASISTENCIA_UNIFICADA");
+  
+  if (!sheetUnificada) {
+    sheetUnificada = ss.insertSheet("ASISTENCIA_UNIFICADA");
+  }
+  
+  const datosUnificados = [];
+  
+  // Cabeceras de la hoja unificada
+  const cabeceras = [
+    "Origen", "Fecha", "Área", "Nombre", "Cargo", 
+    "Ingreso", "Ing. Ref.", "Fin Ref.", "Salida", 
+    "Alerta Ingreso", "Alerta Almuerzo", "Alerta Salida", "Justificación"
+  ];
+  datosUnificados.push(cabeceras);
+  
+  const tz = Session.getScriptTimeZone();
+  
+  // Función auxiliar para parsear fechas
+  const parseFecha = (val) => {
+    if (val instanceof Date) return Utilities.formatDate(val, tz, "dd/MM/yyyy");
+    return String(val).trim();
+  };
+  
+  // Procesar Presenciales
+  if (sheetPresencial) {
+    const dataP = sheetPresencial.getDataRange().getValues();
+    for (let i = 1; i < dataP.length; i++) {
+      let row = dataP[i];
+      if (!row[1] || !row[3]) continue; // Saltar filas sin nombre o fecha
+      
+      datosUnificados.push([
+        "Presencial",           // Origen
+        parseFecha(row[3]),     // Fecha
+        String(row[0] || ""),   // Área
+        String(row[1] || ""),   // Nombre
+        "N/A",                  // Cargo
+        String(row[4] || ""),   // Ingreso
+        String(row[5] || ""),   // Ing. Ref
+        String(row[6] || ""),   // Fin Ref
+        String(row[7] || ""),   // Salida
+        String(row[9] || ""),   // Alerta Ingreso
+        String(row[10] || ""),  // Alerta Almuerzo
+        String(row[11] || ""),  // Alerta Salida
+        ""                      // Justificación
+      ]);
+    }
+  }
+  
+  // Procesar Virtuales
+  if (sheetVirtual) {
+    const dataV = sheetVirtual.getDataRange().getValues();
+    for (let i = 1; i < dataV.length; i++) {
+      let row = dataV[i];
+      if (!row[1] || !row[3]) continue; // Saltar filas sin nombre o fecha
+      
+      datosUnificados.push([
+        "Virtual",              // Origen
+        parseFecha(row[3]),     // Fecha
+        String(row[0] || ""),   // Área
+        String(row[1] || ""),   // Nombre
+        String(row[2] || ""),   // Cargo
+        String(row[4] || ""),   // Ingreso
+        String(row[5] || ""),   // Ing. Ref
+        String(row[6] || ""),   // Fin Ref
+        String(row[7] || ""),   // Salida
+        String(row[8] || ""),   // Alerta Ingreso
+        String(row[9] || ""),   // Alerta Almuerzo
+        String(row[10] || ""),  // Alerta Salida
+        String(row[27] || "")   // Justificación (Columna AB)
+      ]);
+    }
+  }
+  
+  // Limpiar hoja destino y escribir datos
+  sheetUnificada.clearContents();
+  if (datosUnificados.length > 0) {
+    sheetUnificada.getRange(1, 1, datosUnificados.length, cabeceras.length).setValues(datosUnificados);
+    
+    // Formato
+    sheetUnificada.getRange(1, 1, 1, cabeceras.length).setFontWeight("bold").setBackground("#d9ead3");
+    sheetUnificada.setFrozenRows(1);
+  }
+  
+  SpreadsheetApp.getUi().alert("✅ Sincronización completada exitosamente.");
+}

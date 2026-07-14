@@ -1,0 +1,289 @@
+/**
+ * @file AsistenciaVirtual_Code.gs
+ * @description Backend para asistencia remota con historial de auditoría completo (4 registros x día).
+ */
+
+const SPREADSHEET_ID = "1XVIyEJ7zLkgxBjIfnI_McdrrjgzAZemh-e_CrJQNKnw";
+const DATA_SHEET_NAME = "COLABORADORES UVA";
+const VIRTUAL_ATTENDANCE_SHEET_NAME = "Nuevo registro de asistencia virtuales"; 
+const REQUIRED_DOMAIN = "usmpvirtual.edu.pe";
+
+function doGet() {
+  const userEmail = Session.getActiveUser().getEmail();
+  const template = HtmlService.createTemplateFromFile('AsistenciaVirtual_Index');
+  template.userEmail = userEmail; 
+  return template.evaluate()
+    .setTitle('Registro de Asistencia Virtual')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1.0')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function getUserData(email) {
+  try {
+    if (!email || !email.endsWith('@' + REQUIRED_DOMAIN)) return null;
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const sheet = ss.getSheetByName(DATA_SHEET_NAME);
+    if (!sheet) throw new Error("Base de datos no encontrada.");
+
+    const data = sheet.getDataRange().getValues();
+    
+    // Columnas: C=2(Nombre), E=4(Área), F=5(Cargo), J=9(Email)
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][9] && data[i][9].toString().trim().toLowerCase() === email.trim().toLowerCase()) {
+        return { name: data[i][2], area: data[i][4], cargo: data[i][5], email: email };
+      }
+    }
+    return null;
+  } catch (error) {
+    throw new Error("Error de conexión BD.");
+  }
+}
+
+function getDiffInMinutes(time1, time2) {
+  if (!time1 || !time2 || typeof time1 !== 'string' || typeof time2 !== 'string') return 0;
+  try {
+    const [h1, m1] = time1.split(':').map(Number);
+    const [h2, m2] = time2.split(':').map(Number);
+    return (h1 * 60 + m1) - (h2 * 60 + m2);
+  } catch(e) { return 0; }
+}
+
+function recordVirtualAttendance(payload) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000); 
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    let sheet = ss.getSheetByName(VIRTUAL_ATTENDANCE_SHEET_NAME);
+    const dataSheet = ss.getSheetByName(DATA_SHEET_NAME);
+
+    // Si la hoja no existe o está vacía, creamos los 27 encabezados
+    if (!sheet) {
+      sheet = ss.insertSheet(VIRTUAL_ATTENDANCE_SHEET_NAME);
+    }
+    if (sheet.getLastRow() === 0) {
+      const headers = [
+        "Área", "Nombre", "Cargo", "Fecha", "Ingreso", "Ingreso refrigerio", "Fin refrigerio", "Salida", 
+        "Alerta Ingreso", "Alerta Almuerzo", "Alerta Salida", 
+        "IP Ingreso", "GPS Ingreso", "Maps Ingreso", "Disp. Ingreso",
+        "IP Ini.Ref", "GPS Ini.Ref", "Maps Ini.Ref", "Disp. Ini.Ref",
+        "IP Fin.Ref", "GPS Fin.Ref", "Maps Fin.Ref", "Disp. Fin.Ref",
+        "IP Salida", "GPS Salida", "Maps Salida", "Disp. Salida"
+      ];
+      sheet.appendRow(headers);
+      sheet.setFrozenRows(1);
+    }
+    
+    const now = new Date();
+    const tz = Session.getScriptTimeZone();
+    const fecha = Utilities.formatDate(now, tz, "dd/MM/yyyy");
+    const hora = Utilities.formatDate(now, tz, "HH:mm:ss");
+    const horaStr = Utilities.formatDate(now, tz, "HH:mm");
+
+    // Construir datos de auditoría
+    const mapaEnlace = (payload.latitude !== "N/A" && payload.longitude !== "N/A") 
+      ? `https://maps.google.com/?q=${payload.latitude},${payload.longitude}` 
+      : "Sin ubicación";
+    const ipData = `${payload.ip} - ${payload.city}`;
+    const gpsPrec = `${payload.accuracy}m`;
+    const device = payload.device;
+
+    // 1. Buscar si ya marcó hoy
+    const attData = sheet.getDataRange().getValues();
+    let marcasHoy = 0;
+    let rowIndex = -1;
+    
+    for (let i = attData.length - 1; i >= 1; i--) { 
+      let rowName = attData[i][1]; 
+      let rowDate = attData[i][3]; 
+      if (!rowName || !rowDate) continue;
+
+      let sheetDateStr = (rowDate instanceof Date) ? Utilities.formatDate(rowDate, tz, "dd/MM/yyyy") : String(rowDate).trim();
+
+      if (rowName === payload.name && sheetDateStr === fecha) {
+        rowIndex = i + 1; 
+        if (attData[i][4] !== "") marcasHoy++; // E(Ingreso)
+        if (attData[i][5] !== "") marcasHoy++; // F(Ingreso ref)
+        if (attData[i][6] !== "") marcasHoy++; // G(Fin ref)
+        if (attData[i][7] !== "") marcasHoy++; // H(Salida)
+        break; 
+      }
+    }
+
+    if (marcasHoy >= 4) throw new Error("Jornada de 4 marcas completada para hoy.");
+
+    // 2. Extraer Horario Programado para validaciones (Si es Domingo u otro día)
+    const colabData = dataSheet.getDataRange().getValues();
+    let prog = { ingreso: "09:00", salida: "18:00", modalidadDia: "Virtual" }; 
+    const dayOfWeek = now.getDay(); 
+    let baseCol = -1;
+    
+    if (dayOfWeek >= 1 && dayOfWeek <= 6) {
+      baseCol = 13 + ((dayOfWeek - 1) * 4); 
+    }
+
+    for (let c = 1; c < colabData.length; c++) {
+      if (colabData[c][2] === payload.name && baseCol !== -1) { 
+        let rawIng = colabData[c][baseCol];
+        let rawSal = colabData[c][baseCol + 3];
+        if (rawIng instanceof Date) prog.ingreso = Utilities.formatDate(rawIng, tz, "HH:mm");
+        else if(typeof rawIng === 'string' && rawIng.includes(":")) prog.ingreso = rawIng.substring(0,5);
+        
+        if (rawSal instanceof Date) prog.salida = Utilities.formatDate(rawSal, tz, "HH:mm");
+        else if(typeof rawSal === 'string' && rawSal.includes(":")) prog.salida = rawSal.substring(0,5);
+        
+        let modalityCol = 38 + (dayOfWeek - 1);
+        if (modalityCol >= 38 && modalityCol <= 43) {
+           prog.modalidadDia = String(colabData[c][modalityCol]).trim();
+        }
+        break;
+      }
+    }
+
+    // --- NUEVAS VALIDACIONES (Dispositivo y Modalidad) ---
+    if (payload.device === "Móvil") {
+      throw new Error("El empleado debe realizar sus funciones exclusivamente desde su estación de trabajo y no desde dispositivos móviles.");
+    }
+    
+    if (prog.modalidadDia.toLowerCase() === "presencial") {
+      throw new Error("Usted registra que el día de hoy debe marcar en modalidad presencial.");
+    }
+
+    // --- LÓGICA DE AUDITORÍA Y REGISTRO ---
+    
+    // Cálculo de la columna base de auditoría (L = 12, P = 16, T = 20, X = 24)
+    // marcasHoy: 0(Ingreso)=12, 1(IniRef)=16, 2(FinRef)=20, 3(Salida)=24
+    const auditBaseCol = 12 + (marcasHoy * 4);
+
+    if (marcasHoy === 0) {
+      if (getDiffInMinutes(prog.ingreso, horaStr) > 15) {
+         throw new Error("Debe esperar a que sea el horario establecido o 15 minutos antes (su horario es " + prog.ingreso + ").");
+      }
+
+      // 1ª MARCA (INGRESO) -> Crear nueva fila y escribir primeras 4 columnas de auditoría
+      let alertaIngreso = (getDiffInMinutes(horaStr, prog.ingreso) > 10) ? "⚠️ Tardanza" : "OK";
+      
+      const newRow = Array(27).fill(""); // Creamos un array vacío de 27 columnas
+      newRow[0] = payload.area;
+      newRow[1] = payload.name;
+      newRow[2] = payload.cargo;
+      newRow[3] = fecha;
+      newRow[4] = hora; // E: Ingreso
+      newRow[8] = alertaIngreso; // I: Alerta Ingreso
+      
+      // Bloque de auditoría Ingreso (L, M, N, O)
+      newRow[11] = ipData;
+      newRow[12] = gpsPrec;
+      newRow[13] = mapaEnlace;
+      newRow[14] = device;
+      
+      sheet.appendRow(newRow);
+      return { success: true, message: `Ingreso registrado a las ${hora}`, marcas: 1 };
+    
+    } else {
+      // SIGUIENTES MARCAS -> Actualizar fila existente
+      const colIndex = 5 + marcasHoy; // E=5, F=6, G=7, H=8
+      sheet.getRange(rowIndex, colIndex).setValue(hora); // Escribe la Hora
+      
+      // Escribe las 4 celdas de auditoría horizontalmente en sus respectivas columnas
+      sheet.getRange(rowIndex, auditBaseCol).setValue(ipData);
+      sheet.getRange(rowIndex, auditBaseCol + 1).setValue(gpsPrec);
+      sheet.getRange(rowIndex, auditBaseCol + 2).setValue(mapaEnlace);
+      sheet.getRange(rowIndex, auditBaseCol + 3).setValue(device);
+      
+      let msg = "";
+      
+      if (marcasHoy === 1) { // INGRESO REFRIGERIO
+        msg = "Inicio de refrigerio registrado";
+      } 
+      else if (marcasHoy === 2) { // FIN REFRIGERIO
+        let ingRef = String(sheet.getRange(rowIndex, 6).getValue()); // Lee Col F
+        if (ingRef && ingRef.includes(":")) {
+           let ingRefStr = ingRef.substring(0,5);
+           if (getDiffInMinutes(horaStr, ingRefStr) > 75) {
+             sheet.getRange(rowIndex, 10).setValue("⚠️ Exceso Almuerzo"); // Col J
+           } else {
+             sheet.getRange(rowIndex, 10).setValue("OK");
+           }
+        }
+        msg = "Fin de refrigerio registrado";
+      } 
+      else if (marcasHoy === 3) { // SALIDA
+        if (getDiffInMinutes(prog.salida, horaStr) > 5) {
+          sheet.getRange(rowIndex, 11).setValue("⚠️ Salida anticipada"); // Col K
+        } else {
+          sheet.getRange(rowIndex, 11).setValue("OK");
+        }
+        msg = "Salida registrada";
+      }
+
+      SpreadsheetApp.flush();
+      return { success: true, message: `${msg} a las ${hora}`, marcas: marcasHoy + 1 };
+    }
+
+  } catch (error) {
+    if (error.message.includes("lock")) throw new Error("Servidor ocupado. Intente en 5 seg.");
+    throw new Error(error.message);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getMyReports(email) {
+  const userData = getUserData(email);
+  if (!userData) throw new Error("Usuario no encontrado.");
+  
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sheet = ss.getSheetByName(VIRTUAL_ATTENDANCE_SHEET_NAME);
+  if (!sheet) return [];
+  
+  const data = sheet.getDataRange().getValues();
+  const reports = [];
+  
+  const treintaDiasAtras = new Date();
+  treintaDiasAtras.setDate(treintaDiasAtras.getDate() - 30);
+  const tz = Session.getScriptTimeZone();
+  
+  for (let i = data.length - 1; i >= 1; i--) {
+    let row = data[i];
+    if (row[1] === userData.name) {
+      let rowDate = null;
+      if (row[3] instanceof Date) {
+        rowDate = row[3];
+      } else {
+        const parts = String(row[3]).split('/');
+        if (parts.length === 3) {
+          rowDate = new Date(parts[2], parts[1] - 1, parts[0]);
+        }
+      }
+      
+      if (rowDate && rowDate >= treintaDiasAtras) {
+        reports.push({
+          id: i + 1,
+          fecha: row[3] instanceof Date ? Utilities.formatDate(row[3], tz, "dd/MM/yyyy") : String(row[3]),
+          modalidad: "Virtual",
+          ingreso: String(row[4]).trim(),
+          salida: String(row[7]).trim(),
+          alertaIngreso: String(row[8]).trim(),
+          justIngreso: String(row[27] || "").trim() // Columna AB es índice 27
+        });
+      }
+      
+      if (reports.length >= 30) break;
+    }
+  }
+  return reports;
+}
+
+function submitJustification(payload) {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sheet = ss.getSheetByName(VIRTUAL_ATTENDANCE_SHEET_NAME);
+  if (!sheet) throw new Error("Hoja no encontrada.");
+  
+  const rowIndex = payload.id;
+  if (rowIndex > 1) {
+    sheet.getRange(rowIndex, 28).setValue(payload.texto);
+  }
+  return { success: true };
+}
